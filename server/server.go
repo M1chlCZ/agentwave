@@ -117,6 +117,10 @@ func serve(
 			serveJobEvents(store, actor, id, response, request)
 			return
 		}
+		if id, ok := jobID(request.URL.Path); ok {
+			serveCancelJob(store, actor, id, response, request)
+			return
+		}
 		if rejectQuery(request, response) {
 			return
 		}
@@ -139,6 +143,18 @@ func eventsJobID(path string) (string, bool) {
 		return "", false
 	}
 	id := path[len(prefix) : len(path)-len(suffix)]
+	if len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" {
+		return "", false
+	}
+	return id, true
+}
+
+func jobID(path string) (string, bool) {
+	const prefix = "/jobs/"
+	if !strings.HasPrefix(path, prefix) {
+		return "", false
+	}
+	id := path[len(prefix):]
 	if len(id) != 32 || strings.Trim(id, "0123456789abcdef") != "" {
 		return "", false
 	}
@@ -334,6 +350,27 @@ func parseHistoryLimit(request *http.Request) (int, bool) {
 		return 0, false
 	}
 	return limit, true
+}
+
+func serveCancelJob(store *agentwave.Store, actor, id string, response http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodDelete {
+		response.Header().Set("Allow", http.MethodDelete)
+		fail(response, http.StatusMethodNotAllowed)
+		return
+	}
+	if rejectQuery(request, response) {
+		return
+	}
+	if err := store.CancelJob(actor, id); err != nil {
+		fail(response, http.StatusNotFound)
+		return
+	}
+	current, found := store.Current(actor)
+	if !found || current.ID != id {
+		fail(response, http.StatusNotFound)
+		return
+	}
+	writeJob(response, current, http.StatusOK)
 }
 
 func serveJobEvents(store *agentwave.Store, actor, id string, response http.ResponseWriter, request *http.Request) {

@@ -339,3 +339,41 @@ func TestStoreCloseReleasesWatchers(t *testing.T) {
 		t.Fatalf("watchers after store close: %#v", stats)
 	}
 }
+
+func TestCancelledJobIsRecordedOnceInHistory(t *testing.T) {
+	t.Parallel()
+
+	started := make(chan struct{}, 1)
+	store, err := NewStore(
+		context.Background(),
+		testPolicy(),
+		func(ctx context.Context, _, _ string) (Suggestion, error) {
+			started <- struct{}{}
+			<-ctx.Done()
+			return Suggestion{}, ctx.Err()
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created, err := store.Submit(actorA, "Request", "/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	if err = store.CancelJob(actorA, created.ID); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+	entries := store.History(actorA, 0)
+	if len(entries) != 1 || !entries[0].Cancelled || entries[0].Status != statusFailed ||
+		entries[0].ID != created.ID || entries[0].FinishedAt.IsZero() {
+		t.Fatalf("cancelled history: %#v", entries)
+	}
+	if other := store.History(actorB, 0); len(other) != 0 {
+		t.Fatalf("other actor history: %#v", other)
+	}
+	if stats := store.Stats(); stats.FailedGenerations != 1 || stats.ActiveGenerations != 0 {
+		t.Fatalf("stats after cancel: %#v", stats)
+	}
+}

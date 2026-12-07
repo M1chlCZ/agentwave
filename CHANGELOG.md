@@ -3,6 +3,20 @@
 All notable changes to this project are documented in this file. The format
 follows Keep a Changelog, and the project uses semantic versioning.
 
+## [Unreleased]
+
+### Added
+
+- Job cancellation: `DELETE /jobs/{id}` cancels the running job of the actor
+  and returns `200` with the job, `404` for an unknown or other-actor id and
+  `405` for any other method. `Store.CancelJob` and `ErrNotFound` expose the
+  same operation to embedders; the store cancels the generation context and
+  frees the actor immediately, and a repeated cancel on a terminal job is a
+  no-op that returns `nil`.
+- `Job.Cancelled` marks a cancelled job. A cancelled job keeps the `failed`
+  status so existing pollers do not hang; the field is omitted from JSON when
+  it is false, and history entries and job events carry it too.
+
 ## [0.3.0] - 2026-10-13
 
 ### Added

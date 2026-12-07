@@ -592,3 +592,103 @@ func TestReloadPolicy(t *testing.T) {
 		t.Fatalf("closed store reload: %v", err)
 	}
 }
+
+func TestCancelJobFreesTheActor(t *testing.T) {
+	t.Parallel()
+
+	started := make(chan struct{}, 2)
+	store, err := NewStore(
+		context.Background(),
+		testPolicy(),
+		func(ctx context.Context, _, _ string) (Suggestion, error) {
+			started <- struct{}{}
+			<-ctx.Done()
+			return Suggestion{}, ctx.Err()
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+	created, err := store.Submit(actorA, "Request", "/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	if err = store.CancelJob(actorA, created.ID); err != nil {
+		t.Fatal(err)
+	}
+	if stats := store.Stats(); stats.ActiveGenerations != 0 || stats.FailedGenerations != 1 {
+		t.Fatalf("stats after cancel: %#v", stats)
+	}
+	current, found := store.Current(actorA)
+	if !found || current.ID != created.ID || !current.Cancelled || current.Status != statusFailed ||
+		current.Message != defaultFailed || current.Action != actionHelp || current.Module != moduleNone ||
+		current.Query != "" {
+		t.Fatalf("cancelled job: %#v %v", current, found)
+	}
+	if err = store.CancelJob(actorA, created.ID); err != nil {
+		t.Fatalf("repeated cancel: %v", err)
+	}
+	if entries := store.History(actorA, 0); len(entries) != 1 || !entries[0].Cancelled {
+		t.Fatalf("history after repeated cancel: %#v", entries)
+	}
+	for _, unknown := range []struct{ actor, id string }{
+		{actorA, strings.Repeat("a", 32)},
+		{actorA, ""},
+		{actorB, created.ID},
+		{"not-a-uuid", created.ID},
+	} {
+		if cancelErr := store.CancelJob(unknown.actor, unknown.id); !errors.Is(cancelErr, ErrNotFound) {
+			t.Fatalf("cancel %q %q: %v", unknown.actor, unknown.id, cancelErr)
+		}
+	}
+	if _, err = store.Submit(actorA, "Second request", "/app"); err != nil {
+		t.Fatalf("submit after cancel: %v", err)
+	}
+	<-started
+}
+
+func TestCancelJobOnTerminalJobKeepsTheResult(t *testing.T) {
+	t.Parallel()
+
+	store, err := NewStore(
+		context.Background(),
+		testPolicy(),
+		func(_ context.Context, prompt, _ string) (Suggestion, error) {
+			return Suggestion{Message: prompt, Action: actionHelp, Module: moduleNone}, nil
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(store.Close)
+	created, err := store.Submit(actorA, "Request", "/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	finished := awaitFinished(t, store, actorA)
+	if finished.Status != statusReady {
+		t.Fatalf("finished job: %#v", finished)
+	}
+	if err = store.CancelJob(actorA, created.ID); err != nil {
+		t.Fatalf("cancel of a terminal job: %v", err)
+	}
+	current, found := store.Current(actorA)
+	if !found || current.Status != statusReady || current.Cancelled || current.Message != "Request" {
+		t.Fatalf("terminal job changed: %#v %v", current, found)
+	}
+}
+
+func TestCancelledFieldIsOmittedUnlessSet(t *testing.T) {
+	t.Parallel()
+
+	ready, err := json.Marshal(Job{ID: "id", Status: statusReady})
+	if err != nil || strings.Contains(string(ready), "cancelled") {
+		t.Fatalf("ready job carries cancelled: %s %v", ready, err)
+	}
+	cancelled, err := json.Marshal(Job{ID: "id", Status: statusFailed, Cancelled: true})
+	if err != nil || !strings.Contains(string(cancelled), `"cancelled":true`) {
+		t.Fatalf("cancelled job: %s %v", cancelled, err)
+	}
+}

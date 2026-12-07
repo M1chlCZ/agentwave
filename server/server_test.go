@@ -357,3 +357,63 @@ func TestMetricsEndpointAcceptsTemplateSubmissions(t *testing.T) {
 		t.Fatalf("stored job: %#v", current)
 	}
 }
+
+func TestCancelJobRouteCancelsAndReportsStatus(t *testing.T) {
+	t.Parallel()
+
+	started := make(chan struct{}, 2)
+	store := newTestStore(t, func(ctx context.Context, _, _ string) (agentwave.Suggestion, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		return agentwave.Suggestion{}, ctx.Err()
+	})
+	handler := server.New(store)
+	created := serveRequest(handler, http.MethodPost, "/jobs", `{"prompt":"Help","route":"/app"}`, actor)
+	if created.Code != http.StatusAccepted {
+		t.Fatalf("create: %d %s", created.Code, created.Body)
+	}
+	var job agentwave.Job
+	if err := json.Unmarshal(created.Body.Bytes(), &job); err != nil || len(job.ID) != 32 {
+		t.Fatalf("created job: %#v %v", job, err)
+	}
+	<-started
+	other := "22222222-2222-4222-8222-222222222222"
+	for _, test := range []struct {
+		name, method, path, identity string
+		want                         int
+	}{
+		{"unknown id", http.MethodDelete, "/jobs/" + strings.Repeat("a", 32), actor, http.StatusNotFound},
+		{"other actor", http.MethodDelete, "/jobs/" + job.ID, other, http.StatusNotFound},
+		{"missing actor", http.MethodDelete, "/jobs/" + job.ID, "", http.StatusUnauthorized},
+		{"get", http.MethodGet, "/jobs/" + job.ID, actor, http.StatusMethodNotAllowed},
+		{"post", http.MethodPost, "/jobs/" + job.ID, actor, http.StatusMethodNotAllowed},
+		{"query", http.MethodDelete, "/jobs/" + job.ID + "?force=1", actor, http.StatusUnprocessableEntity},
+	} {
+		got := serveRequest(handler, test.method, test.path, "", test.identity)
+		if got.Code != test.want {
+			t.Fatalf("%s: %d %s", test.name, got.Code, got.Body)
+		}
+		if test.want == http.StatusMethodNotAllowed && got.Header().Get("Allow") != http.MethodDelete {
+			t.Fatalf("%s allow header: %q", test.name, got.Header().Get("Allow"))
+		}
+	}
+	cancelled := serveRequest(handler, http.MethodDelete, "/jobs/"+job.ID, "", actor)
+	if cancelled.Code != http.StatusOK || cancelled.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("cancel: %d %s", cancelled.Code, cancelled.Body)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(cancelled.Body.Bytes(), &fields); err != nil {
+		t.Fatal(err)
+	}
+	if fields["id"] != job.ID || fields["status"] != "failed" || fields["cancelled"] != true {
+		t.Fatalf("cancelled response: %#v", fields)
+	}
+	if again := serveRequest(handler, http.MethodDelete, "/jobs/"+job.ID, "", actor); again.Code != http.StatusOK ||
+		again.Body.String() != cancelled.Body.String() {
+		t.Fatalf("repeated cancel: %d %s", again.Code, again.Body)
+	}
+	if got := serveRequest(handler, http.MethodPost, "/jobs", `{"prompt":"Again","route":"/app"}`, actor); got.Code != http.StatusAccepted {
+		t.Fatalf("submit after cancel: %d %s", got.Code, got.Body)
+	}
+	<-started
+}

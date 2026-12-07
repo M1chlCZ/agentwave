@@ -5,13 +5,13 @@
 [![Docker Hub](https://img.shields.io/docker/v/m1chl/agentwave/latest?color=green&label=Docker%20Hub&logo=docker&style=flat)](https://hub.docker.com/r/m1chl/agentwave)
 [![Docker Pulls](https://img.shields.io/docker/pulls/m1chl/agentwave?logo=docker&style=flat)](https://hub.docker.com/r/m1chl/agentwave)
 
-agentwave is an embeddable agent assistant for CRM systems, admin panels,
+`agentwave` is an embeddable assistant for CRM systems, admin panels,
 dashboards and internal tools. It turns a short request and the current screen
-route into one validated suggestion. The suggestion proposes exactly one action.
-The assistant never performs the action. Your application receives the
-suggestion and stays in control.
+route into one validated suggestion that proposes exactly one action. It never
+performs that action. Your application receives the suggestion and stays in
+control.
 
-The module has zero external dependencies and contains three packages.
+The module has no external dependencies and contains three packages.
 
 | Package | Purpose |
 | --- | --- |
@@ -47,11 +47,11 @@ Codex CLI  (read-only sandbox, all tools disabled)
 model
 ```
 
-The service listens only on a Unix socket. A process can connect only when it
-has access to the socket file. Your backend is the only client. The Codex CLI
+The service listens only on a Unix socket, so a process can connect only when
+it can access the socket file. Your backend is the only client. The Codex CLI
 runs in a read-only sandbox with a fixed environment and every tool feature
-disabled. The model receives the request and route as untrusted data. Every
-result must match the policy. A result outside the policy becomes a failed job.
+disabled, and the model receives the request and route as untrusted data.
+Every result must match the policy; anything outside it becomes a failed job.
 
 ## Quick start
 
@@ -217,8 +217,8 @@ createServer((incoming, outgoing) => {
 ```
 
 The browser calls `GET /assistant/healthz`, `POST /assistant/jobs`,
-`GET /assistant/job`, `GET /assistant/jobs/history` and
-`GET /assistant/jobs/{id}/events`.
+`GET /assistant/job`, `GET /assistant/jobs/history`,
+`GET /assistant/jobs/{id}/events` and `DELETE /assistant/jobs/{id}`.
 
 ## Policy reference
 
@@ -257,6 +257,7 @@ validation.
 | `/job` | `GET` | Return the current job of the actor. | `200`, `204`, `401`, `405`, `422` |
 | `/jobs/history` | `GET` | Return completed jobs of the actor, most recent first. | `200`, `401`, `405`, `422` |
 | `/jobs/{id}/events` | `GET` | Stream the state of one job as server-sent events. | `200`, `401`, `404`, `405`, `422` |
+| `/jobs/{id}` | `DELETE` | Cancel the running job of the actor. | `200`, `401`, `404`, `405`, `422` |
 
 Every route except `/healthz` and `/metrics` requires exactly one `X-Actor-Id`
 header with a lowercase UUID. The body of a `POST /jobs` request is
@@ -292,6 +293,24 @@ Every subscriber has a small bounded buffer. A slow reader is dropped instead
 of blocking the generation worker. With `once=1` the endpoint writes the
 current state as a single event and closes the stream. A job id without a live
 entry yields `404`.
+
+### Job cancellation
+
+`DELETE /jobs/{id}` cancels the running job of the actor. The store cancels the
+generation context, marks the job terminal and frees the actor immediately, so
+the actor can submit a new job right away. The response is `200` with the
+cancelled job. An unknown id, an id of another actor or an id whose live entry
+expired yields `404`; any other method yields `405`.
+
+A cancelled job keeps the `failed` status and adds `"cancelled": true`, so a
+client that only polls the status never hangs. The message stays the policy
+`failed` message and never exposes provider details. Cancelling a job that
+already reached a terminal status changes nothing and returns `200` with the
+stored job. History entries and job events carry the same `cancelled` field.
+
+An embedded store calls `Store.CancelJob(actor, id)`. It returns
+`ErrNotFound` for an unknown or other-actor id and `nil` when the job already
+reached a terminal status.
 
 ## Operations
 

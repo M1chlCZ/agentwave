@@ -55,6 +55,9 @@ var ErrBusy = errors.New("generation busy")
 // ErrCapacity reports that the store cannot admit another entry.
 var ErrCapacity = errors.New("unavailable")
 
+// ErrNotFound reports that the actor has no live job with the requested id.
+var ErrNotFound = errors.New("job not found")
+
 var (
 	actorPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	namePattern  = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
@@ -98,14 +101,17 @@ type Suggestion struct {
 	Query   string `json:"query"`
 }
 
-// Job is the current state of an actor's suggestion.
+// Job is the current state of an actor's suggestion. A job that the caller
+// cancelled keeps the failed status and sets Cancelled, so a poller that only
+// reads the status still sees a terminal job.
 type Job struct {
 	Suggestion
 
-	ID     string `json:"id"`
-	Status string `json:"status"`
-	Prompt string `json:"prompt"`
-	Route  string `json:"route"`
+	ID        string `json:"id"`
+	Status    string `json:"status"`
+	Prompt    string `json:"prompt"`
+	Route     string `json:"route"`
+	Cancelled bool   `json:"cancelled,omitempty"`
 }
 
 // Generator produces one suggestion for a prompt and route.
@@ -121,6 +127,15 @@ type Options struct {
 type entry struct {
 	job     Job
 	expires time.Time
+	run     *generation
+}
+
+// generation is the cancellation handle of one admitted job. The store settles
+// it at most once, either when the worker finishes or when a caller cancels.
+type generation struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	settled bool
 }
 
 // Store holds at most one live job per actor under a fixed policy.
@@ -235,18 +250,19 @@ func (store *Store) SubmitInput(actor string, input Input) (Job, error) {
 		Action:  actionHelp,
 		Module:  moduleNone,
 	}
-	store.entries[actor] = entry{job: current, expires: store.now().Add(entryTTL)}
+	ctx, cancel := context.WithTimeout(store.ctx, store.timeout)
+	pending := &generation{ctx: ctx, cancel: cancel}
+	store.entries[actor] = entry{job: current, expires: store.now().Add(entryTTL), run: pending}
 	store.active++
 	store.started++
 	store.workers.Add(1)
-	go store.run(actor, current)
+	go store.run(actor, current, pending)
 	return current, nil
 }
 
-func (store *Store) run(actor string, current Job) {
+func (store *Store) run(actor string, current Job, pending *generation) {
 	defer store.workers.Done()
-	ctx, cancel := context.WithTimeout(store.ctx, store.timeout)
-	defer cancel()
+	defer pending.cancel()
 	var suggestion Suggestion
 	var err error
 	defer func() {
@@ -255,10 +271,14 @@ func (store *Store) run(actor string, current Job) {
 		}
 		store.mu.Lock()
 		defer store.mu.Unlock()
+		if pending.settled {
+			return
+		}
+		pending.settled = true
 		store.active--
 		current.Status = statusFailed
 		current.Suggestion = Suggestion{Message: store.policy.Failed, Action: actionHelp, Module: moduleNone}
-		if err == nil && ctx.Err() == nil && store.policy.ValidateSuggestion(suggestion) == nil {
+		if err == nil && pending.ctx.Err() == nil && store.policy.ValidateSuggestion(suggestion) == nil {
 			current.Status = statusReady
 			current.Suggestion = suggestion
 		}
@@ -274,7 +294,39 @@ func (store *Store) run(actor string, current Job) {
 		store.recordLocked(actor, current)
 		store.notifyLocked(actor, current)
 	}()
-	suggestion, err = store.generate(ctx, current.Prompt, current.Route)
+	suggestion, err = store.generate(pending.ctx, current.Prompt, current.Route)
+}
+
+// CancelJob cancels the actor's running job with the given id and returns
+// ErrNotFound when the actor has no live job with that id. The cancelled job
+// becomes terminal immediately, so the actor can submit again, and it keeps the
+// failed status with Cancelled set. Cancelling a job that already reached a
+// terminal status changes nothing and returns nil.
+func (store *Store) CancelJob(actor, id string) error {
+	if !ValidActor(actor) || id == "" {
+		return ErrNotFound
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	store.expireLocked()
+	saved, ok := store.entries[actor]
+	if !ok || saved.job.ID != id {
+		return ErrNotFound
+	}
+	if saved.job.Status != statusWorking || saved.run == nil || saved.run.settled {
+		return nil
+	}
+	saved.run.settled = true
+	store.active--
+	store.failed++
+	saved.job.Status = statusFailed
+	saved.job.Cancelled = true
+	saved.job.Suggestion = Suggestion{Message: store.policy.Failed, Action: actionHelp, Module: moduleNone}
+	store.entries[actor] = saved
+	store.recordLocked(actor, saved.job)
+	store.notifyLocked(actor, saved.job)
+	saved.run.cancel()
+	return nil
 }
 
 // Current returns the actor's live job, if any.

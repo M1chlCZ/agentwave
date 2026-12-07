@@ -4,7 +4,7 @@ import "time"
 
 // HistoryEntry is one completed job in the store history. It carries the same
 // fields as a job response plus the time when the job reached its terminal
-// status.
+// status. A cancelled job is recorded as a failed job with Cancelled set.
 type HistoryEntry struct {
 	Job
 	FinishedAt time.Time `json:"finishedAt"`
